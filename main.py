@@ -1,1 +1,668 @@
+import json
+import base64
+import hmac
+import hashlib
+import logging
+import urllib.request
+import urllib.error
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
+import pymysql
+
+import env  # config loader (env.py)
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+
+def utcnow():
+    """Naive UTC datetime (MySQL DATETIME-ku)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def fmt(dt):
+    return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else None
+
+
+# ── Entry Point ──────────────────────────────────────────
+def api(event, context):
+    """
+    Lambda entry point.
+    1. Razorpay webhook (x-razorpay-signature header irundha) -> razorpayWebhook
+    2. Illana event['method'] based routing
+    """
+    try:
+        connection = pymysql.connect(
+            host=env.RDS_HOST,
+            user=env.DB_USER,
+            password=env.DB_PASSWORD,
+            database=env.DB_NAME,
+            connect_timeout=5,
+            cursorclass=pymysql.cursors.DictCursor,
+        )
+    except pymysql.MySQLError as e:
+        logger.error(f"Could not connect to MySQL: {e}")
+        return {"status": 0, "message": "DB connection failed"}
+
+    try:
+        headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items()}
+        if "x-razorpay-signature" in headers:
+            return razorpayWebhook(event, connection, headers)
+
+        method = event.get("method")
+
+        routes = {
+            # Subscription
+            "createRazorpaySubscription": createRazorpaySubscription,
+            "startRazorpaySubscription":  startRazorpaySubscription,
+            "cancelRazorpaySubscription": cancelRazorpaySubscription,
+            "getRazorpayStatus":          getRazorpayStatus,
+            # Rental (single book)
+            "createRentalOrder":          createRentalOrder,
+            "verifyRentalPayment":        verifyRentalPayment,
+            # Access
+            "checkAccess":                checkAccess,
+            # "getAudioUrl":              getAudioUrl,   # TODO: episode/audio table theriyanum
+        }
+
+        handler = routes.get(method)
+        if not handler:
+            return {"status": 0, "message": f"Unknown method: {method}"}
+        return handler(event, connection)
+    finally:
+        connection.close()
+
+
+# ── Helpers ──────────────────────────────────────────────
+def verify_signature(message, signature, secret):
+    if not secret or not signature:
+        return False
+    expected = hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
+def razorpay_request(method, endpoint, key_id, key_secret, payload=None):
+    """Razorpay API call - urllib only (no external packages)."""
+    url = f"https://api.razorpay.com/v1/{endpoint}"
+    encoded = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
+    headers = {"Authorization": f"Basic {encoded}", "Content-Type": "application/json"}
+    data = json.dumps(payload).encode("utf-8") if payload else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            return json.loads(response.read().decode("utf-8")), response.status
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8")
+        try:
+            error_body = json.loads(raw)
+        except ValueError:
+            error_body = {"error": {"description": raw}}
+        return error_body, e.code
+
+
+def fetch_audiobook_plan(user_id):
+    """Profile API-la irunthu audiobook_plan mattum edukkum."""
+    payload = json.dumps({
+        "method": "getprofile",
+        "user_id": int(user_id),
+        "language_id": 0,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        env.PROFILE_API_URL, data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    result = data.get("result", {}) or {}
+    return result.get("audiobook_plan", {}) or {}
+
+
+def get_story_id(event):
+    """App-la irundhu story_id (illa pazhaya book_id) edukkum."""
+    sid = event.get("story_id") or event.get("book_id")
+    if not sid:
+        raise KeyError("story_id")
+    return sid
+
+
+def parse_body(event):
+    if "body" in event:
+        body = event["body"]
+        if isinstance(body, str):
+            body = json.loads(body)
+        return body
+    return event
+
+
+def find_plan(cur, razorpay_plan_id):
+    """planmaster-la live (razorpay_plan_id) illa test (test_razorpay_plan_id) rendula edhulayum thedum."""
+    cur.execute(
+        """SELECT plan_id, plan_duration FROM planmaster
+           WHERE razorpay_plan_id = %s OR test_razorpay_plan_id = %s
+           LIMIT 1""",
+        (razorpay_plan_id, razorpay_plan_id),
+    )
+    return cur.fetchone()
+
+
+def get_total_count(cur, razorpay_plan_id):
+    """
+    Billing cycles count (total_count) decide panna.
+    planmaster.plan_duration-la irundhu edukkum.
+    ASSUMPTION: plan_duration number. >= 28 na DAYS (30/90/365), illana MONTHS (1/3/12).
+    Parse aagala-na env-la irukkura QUARTERLY_PLAN_IDS / MONTHLY_PLAN_IDS fallback.
+    """
+    try:
+        plan = find_plan(cur, razorpay_plan_id)
+        n = int(str(plan["plan_duration"]).strip()) if plan else 0
+        if n > 0:
+            months = round(n / 30) if n >= 28 else n
+            if months <= 1:
+                return 12   # monthly -> 12 cycles = 1 year
+            if months <= 3:
+                return 4    # quarterly -> 4 cycles = 1 year
+            return 1        # yearly
+    except Exception as err:
+        logger.warning(f"plan_duration parse failed: {err}")
+
+    if razorpay_plan_id in env.QUARTERLY_PLANS:
+        return 4
+    if razorpay_plan_id in env.MONTHLY_PLANS:
+        return 12
+    return 1
+
+
+# ═════════════════════════════════════════════════════════
+#  SUBSCRIPTION
+# ═════════════════════════════════════════════════════════
+def createRazorpaySubscription(event, connection):
+    try:
+        body = parse_body(event)
+        staging = body.get("staging", False)
+        user_id = body.get("user_id")
+        plan_id = body.get("plan_id")
+
+        logger.info(f"createSubscription staging={staging}, user_id={user_id}, plan_id={plan_id}")
+
+        if not plan_id:
+            return {"statusCode": 400, "body": json.dumps({"status": 0, "message": "plan_id is required"})}
+        if not user_id:
+            return {"statusCode": 400, "body": json.dumps({"status": 0, "message": "user_id is required"})}
+
+        key_id, key_secret = env.get_razorpay_keys(staging)
+
+        # Plan Razorpay-la irukka nu validate
+        razorpay_plan, plan_status = razorpay_request("GET", f"plans/{plan_id}", key_id, key_secret)
+        if plan_status != 200:
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": "Plan not found in Razorpay. Check plan_id and environment (staging/live).",
+                    "debug": razorpay_plan,
+                }),
+            }
+
+        # Existing active audiobook plan
+        audiobook_plan = fetch_audiobook_plan(user_id)
+        current_plan_data = audiobook_plan if audiobook_plan.get("plan_status") == "Active" else None
+
+        with connection.cursor() as cur:
+            total_count = get_total_count(cur, plan_id)
+        logger.info(f"total_count={total_count}")
+
+        current_razorpay_subscription = None
+        existing_sub_id = None
+        if current_plan_data:
+            existing_sub_id = (
+                current_plan_data.get("razorpay_subscription_id")
+                or current_plan_data.get("original_order_id")
+            )
+
+        if existing_sub_id:
+            try:
+                sub, sub_status = razorpay_request("GET", f"subscriptions/{existing_sub_id}", key_id, key_secret)
+                if sub_status == 200 and sub.get("status") == "active":
+                    current_razorpay_subscription = sub["id"]
+            except Exception as err:
+                logger.warning(f"Could not fetch existing subscription: {err}")
+
+        options = {
+            "plan_id": plan_id,
+            "total_count": total_count,
+            "notes": {
+                "user_id": str(user_id),
+                "type": "update" if current_razorpay_subscription else "subscription",
+                # Webhook (subscription.activated) varum pothu pazhaya subscription-ah cancel pannum
+                "prev_subscription_id": current_razorpay_subscription or "",
+            },
+        }
+
+        razorpay_subscription, create_status = razorpay_request(
+            "POST", "subscriptions", key_id, key_secret, payload=options
+        )
+        if create_status != 200:
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": "Subscription creation failed.",
+                    "debug": razorpay_subscription,
+                }),
+            }
+
+        # Response-ah "body"-kulla wrap panna koodathu
+        return {
+            "statusCode": 200,
+            "headers": {"Content-Type": "application/json"},
+            "status": 1,
+            "subscriptionData": razorpay_subscription,
+            "planData": razorpay_plan,
+        }
+
+    except Exception as error:
+        logger.error(f"createRazorpaySubscription error: {error}")
+        return {"statusCode": 500, "body": json.dumps({"status": 0, "message": str(error)})}
+
+
+def startRazorpaySubscription(event, connection):
+    """
+    App-la payment success aana aprom call aagum.
+    Razorpay checkout kudukkura razorpay_payment_id + razorpay_signature venum.
+    """
+    try:
+        user_id = event["user_id"]
+        r_plan_id = event["plan_id"]  # Razorpay plan ID
+        razorpay_subscription_id = event["razorpay_subscription_id"]
+        razorpay_plan_id = event["razorpay_plan_id"]
+        staging = event.get("staging", False)
+
+        # Signature verify (client-ah nambakoodathu)
+        if env.REQUIRE_SUB_SIGNATURE:
+            payment_id = event.get("razorpay_payment_id")
+            signature = event.get("razorpay_signature")
+            if not payment_id or not signature:
+                return {"status": 0, "message": "razorpay_payment_id and razorpay_signature are required"}
+            _, key_secret = env.get_razorpay_keys(staging)
+            if not verify_signature(f"{payment_id}|{razorpay_subscription_id}", signature, key_secret):
+                return {"status": 0, "message": "Invalid signature"}
+
+        with connection.cursor() as cur:
+            plan_result = find_plan(cur, r_plan_id)
+            if not plan_result:
+                return {"status": 0, "message": "Plan not found"}
+            plan_id = plan_result["plan_id"]
+
+            # Duplicate insert avoid (app retry / webhook already created)
+            cur.execute(
+                "SELECT 1 FROM razorpay_subscription WHERE razorpay_subscription_id = %s LIMIT 1",
+                (razorpay_subscription_id,),
+            )
+            if not cur.fetchone():
+                cur.execute(
+                    """INSERT INTO razorpay_subscription
+                       (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, razorpay_status)
+                       VALUES (%s, %s, %s, %s, %s)""",
+                    (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, "START"),
+                )
+            connection.commit()
+
+        return {"status": 1, "plan_id": plan_id}
+
+    except KeyError as e:
+        return {"status": 0, "message": f"{e.args[0]} is required"}
+    except Exception as e:
+        connection.rollback()
+        logger.error(f"startRazorpaySubscription error: {e}")
+        return {"status": 0, "message": str(e)}
+
+
+def cancelRazorpaySubscription(event, connection):
+    """
+    Default: cancel_at_cycle_end=1 (period mudiyura varaikkum access irukkum - Spotify style).
+    Immediate cancel venum-na event-la "cancelAtCycleEnd": false anuppunga.
+    """
+    try:
+        subscription_id = event.get("subscriptionId")
+        staging = event.get("staging", False)
+        at_cycle_end = bool(event.get("cancelAtCycleEnd", True))
+
+        if not subscription_id:
+            return {"status": 0, "message": "subscriptionId is required"}
+
+        key_id, key_secret = env.get_razorpay_keys(staging)
+
+        result, status_code = razorpay_request(
+            "POST", f"subscriptions/{subscription_id}/cancel",
+            key_id, key_secret,
+            payload={"cancel_at_cycle_end": 1 if at_cycle_end else 0},
+        )
+        logger.info(f"Cancel status={status_code}")
+
+        if status_code == 200 and result.get("id"):
+            current_end = result.get("current_end")
+            end_dt = datetime.fromtimestamp(current_end, timezone.utc).replace(tzinfo=None) if current_end else None
+            new_status = "CANCEL_SCHEDULED" if at_cycle_end else "CANCELLED"
+
+            with connection.cursor() as cur:
+                cur.execute(
+                    """UPDATE razorpay_subscription
+                       SET razorpay_status = %s, current_end = COALESCE(%s, current_end)
+                       WHERE razorpay_subscription_id = %s""",
+                    (new_status, end_dt, subscription_id),
+                )
+                connection.commit()
+            return {"status": 1, "result": result, "access_until": fmt(end_dt) if at_cycle_end else None}
+
+        return {
+            "status": 0,
+            "message": result.get("error", {}).get("description", "Cancel failed"),
+            "debug": result,
+        }
+
+    except Exception as e:
+        connection.rollback()
+        logger.error(f"cancelRazorpaySubscription error: {e}")
+        return {"status": 0, "message": str(e)}
+
+
+def getRazorpayStatus(event, connection):
+    try:
+        subscription_id = event.get("subscriptionId")
+        if not subscription_id:
+            return {"status": 0, "message": "subscriptionId is required"}
+
+        with connection.cursor() as cur:
+            cur.execute(
+                """SELECT razorpay_status FROM razorpay_subscription
+                   WHERE razorpay_subscription_id = %s
+                   AND razorpay_status IN ('subscription.cancelled','cancelled','CANCELLED','CANCEL','cancel')
+                   LIMIT 1""",
+                (subscription_id,),
+            )
+            result = cur.fetchone()
+        return {"status": 1} if result else {"status": 0}
+    except Exception as e:
+        return {"status": 0, "message": str(e)}
+
+
+# ═════════════════════════════════════════════════════════
+#  RENTAL (single book, one-time payment -> Orders API)
+# ═════════════════════════════════════════════════════════
+def createRentalOrder(event, connection):
+    try:
+        user_id = event["user_id"]
+        story_id = get_story_id(event)
+        staging = event.get("staging", False)
+        key_id, key_secret = env.get_razorpay_keys(staging)
+
+        with connection.cursor() as cur:
+            # Already active rental irundha marubadiyum pay panna vendam
+            cur.execute(
+                """SELECT expires_at FROM book_rentals
+                   WHERE user_id=%s AND story_id=%s AND status='PAID' AND expires_at > %s
+                   ORDER BY expires_at DESC LIMIT 1""",
+                (user_id, story_id, utcnow()),
+            )
+            active = cur.fetchone()
+            if active:
+                return {"status": 0, "message": "Book already rented", "expires_at": fmt(active["expires_at"])}
+
+            # Price SERVER-la irundhu (client amount nambakoodathu)
+            cur.execute("SELECT rent_price_inr, rent_days FROM storymaster WHERE story_id=%s", (story_id,))
+            book = cur.fetchone()
+            if not book or book.get("rent_price_inr") is None:
+                return {"status": 0, "message": "Book not available for rent"}
+
+            amount_paise = int((Decimal(str(book["rent_price_inr"])) * 100).to_integral_value())
+            rent_days = int(book.get("rent_days") or env.DEFAULT_RENT_DAYS)
+
+            order, code = razorpay_request("POST", "orders", key_id, key_secret, {
+                "amount": amount_paise,
+                "currency": "INR",
+                "receipt": f"rent_{user_id}_{story_id}"[:40],
+                "notes": {"user_id": str(user_id), "story_id": str(story_id), "type": "rental"},
+            })
+            if code != 200:
+                return {"status": 0, "message": "Order creation failed", "debug": order}
+
+            cur.execute(
+                """INSERT INTO book_rentals
+                   (user_id, story_id, razorpay_order_id, amount_paise, rent_days)
+                   VALUES (%s,%s,%s,%s,%s)""",
+                (user_id, story_id, order["id"], amount_paise, rent_days),
+            )
+            connection.commit()
+
+        return {"status": 1, "order": order, "rent_days": rent_days}
+
+    except KeyError as e:
+        return {"status": 0, "message": f"{e.args[0]} is required"}
+    except Exception as e:
+        connection.rollback()
+        logger.error(f"createRentalOrder error: {e}")
+        return {"status": 0, "message": str(e)}
+
+
+def mark_rental_paid(connection, order_id, payment_id):
+    """verifyRentalPayment and webhook rendum idha use pannum. Idempotent."""
+    now = utcnow()
+    with connection.cursor() as cur:
+        cur.execute(
+            """UPDATE book_rentals
+               SET status='PAID', razorpay_payment_id=%s, rented_at=%s,
+                   expires_at = DATE_ADD(%s, INTERVAL rent_days DAY)
+               WHERE razorpay_order_id=%s AND status='CREATED'""",
+            (payment_id, now, now, order_id),
+        )
+        updated = cur.rowcount
+        connection.commit()
+    return updated
+
+
+def verifyRentalPayment(event, connection):
+    try:
+        order_id = event["razorpay_order_id"]
+        payment_id = event["razorpay_payment_id"]
+        signature = event["razorpay_signature"]
+        staging = event.get("staging", False)
+        _, key_secret = env.get_razorpay_keys(staging)
+
+        if not verify_signature(f"{order_id}|{payment_id}", signature, key_secret):
+            return {"status": 0, "message": "Invalid signature"}
+
+        mark_rental_paid(connection, order_id, payment_id)
+
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT status, expires_at FROM book_rentals WHERE razorpay_order_id=%s", (order_id,)
+            )
+            row = cur.fetchone()
+        if not row or row["status"] != "PAID":
+            return {"status": 0, "message": "Rental not found"}
+
+        return {"status": 1, "expires_at": fmt(row["expires_at"])}
+
+    except KeyError as e:
+        return {"status": 0, "message": f"{e.args[0]} is required"}
+    except Exception as e:
+        connection.rollback()
+        logger.error(f"verifyRentalPayment error: {e}")
+        return {"status": 0, "message": str(e)}
+
+
+# ═════════════════════════════════════════════════════════
+#  ACCESS CHECK (subscription OR rental)
+# ═════════════════════════════════════════════════════════
+def has_active_subscription(connection, user_id):
+    now = utcnow()
+    with connection.cursor() as cur:
+        cur.execute(
+            """SELECT razorpay_status, current_end FROM razorpay_subscription
+               WHERE user_id=%s
+               AND (razorpay_status = 'ACTIVE'
+                    OR (razorpay_status = 'CANCEL_SCHEDULED' AND current_end > %s))
+               LIMIT 1""",
+            (user_id, now),
+        )
+        return cur.fetchone() is not None
+
+
+def get_active_rental(connection, user_id, story_id):
+    with connection.cursor() as cur:
+        cur.execute(
+            """SELECT expires_at FROM book_rentals
+               WHERE user_id=%s AND story_id=%s AND status='PAID' AND expires_at > %s
+               ORDER BY expires_at DESC LIMIT 1""",
+            (user_id, story_id, utcnow()),
+        )
+        return cur.fetchone()
+
+
+def user_has_access(connection, user_id, story_id):
+    """returns (allowed, via, rental_expires_at)"""
+    if has_active_subscription(connection, user_id):
+        return True, "subscription", None
+    rental = get_active_rental(connection, user_id, story_id)
+    if rental:
+        return True, "rental", rental["expires_at"]
+    return False, None, None
+
+
+def checkAccess(event, connection):
+    try:
+        user_id = event["user_id"]
+        story_id = get_story_id(event)
+        allowed, via, expires = user_has_access(connection, user_id, story_id)
+        return {"status": 1, "hasAccess": allowed, "via": via, "rental_expires_at": fmt(expires)}
+    except KeyError as e:
+        return {"status": 0, "message": f"{e.args[0]} is required"}
+    except Exception as e:
+        logger.error(f"checkAccess error: {e}")
+        return {"status": 0, "message": str(e)}
+
+
+def getAudioUrl(event, connection):
+    """Access irundha mattum short-lived presigned S3 URL kudukkum."""
+    try:
+        user_id = event["user_id"]
+        story_id = get_story_id(event)
+
+        allowed, via, _ = user_has_access(connection, user_id, story_id)
+        if not allowed:
+            return {"status": 0, "message": "No active subscription or rental"}
+
+        with connection.cursor() as cur:
+            cur.execute("SELECT audio_s3_key FROM storymaster WHERE story_id=%s  -- TODO: audio episode table-ku maathanum", (story_id,))
+            book = cur.fetchone()
+        if not book or not book.get("audio_s3_key"):
+            return {"status": 0, "message": "Audio not found"}
+
+        import boto3  # Lambda runtime-la already irukku
+        s3 = boto3.client("s3")
+        url = s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": env.AUDIO_BUCKET, "Key": book["audio_s3_key"]},
+            ExpiresIn=env.AUDIO_URL_TTL,
+        )
+        return {"status": 1, "url": url, "expires_in": env.AUDIO_URL_TTL, "via": via}
+
+    except KeyError as e:
+        return {"status": 0, "message": f"{e.args[0]} is required"}
+    except Exception as e:
+        logger.error(f"getAudioUrl error: {e}")
+        return {"status": 0, "message": str(e)}
+
+
+# ═════════════════════════════════════════════════════════
+#  WEBHOOK (source of truth)
+# ═════════════════════════════════════════════════════════
+SUB_STATUS_MAP = {
+    "subscription.activated": "ACTIVE",
+    "subscription.charged":   "ACTIVE",
+    "subscription.resumed":   "ACTIVE",
+    "subscription.pending":   "PENDING",
+    "subscription.halted":    "HALTED",     # payment fail -> access stop
+    "subscription.paused":    "PAUSED",
+    "subscription.cancelled": "CANCELLED",
+    "subscription.completed": "COMPLETED",
+}
+
+
+def razorpayWebhook(event, connection, headers):
+    raw = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        raw = base64.b64decode(raw).decode("utf-8")  # signature RAW body-la thaan verify pannanum
+
+    signature = headers.get("x-razorpay-signature")
+
+    # Live secret / test secret edhu match aagudhu-nu paathu environment theriyum
+    if verify_signature(raw, signature, env.RZP_WEBHOOK_SECRET_LIVE):
+        staging = False
+    elif verify_signature(raw, signature, env.RZP_WEBHOOK_SECRET_TEST):
+        staging = True
+    else:
+        logger.warning("Webhook signature mismatch")
+        return {"statusCode": 400, "body": "invalid signature"}
+
+    try:
+        payload = json.loads(raw)
+        evt = payload.get("event")
+        logger.info(f"Webhook event={evt}")
+
+        if evt in SUB_STATUS_MAP:
+            handle_subscription_event(connection, payload, evt, staging)
+        elif evt == "order.paid":
+            order = payload["payload"]["order"]["entity"]
+            payment = payload["payload"]["payment"]["entity"]
+            mark_rental_paid(connection, order["id"], payment["id"])
+
+        return {"statusCode": 200, "body": "ok"}
+
+    except Exception as e:
+        connection.rollback()
+        logger.error(f"Webhook processing error: {e}")
+        # 500 return panna Razorpay retry pannum
+        return {"statusCode": 500, "body": "error"}
+
+
+def handle_subscription_event(connection, payload, evt, staging):
+    sub = payload["payload"]["subscription"]["entity"]
+    sub_id = sub["id"]
+    new_status = SUB_STATUS_MAP[evt]
+    notes = sub.get("notes") or {}
+    if isinstance(notes, list):  # Razorpay empty notes-ah [] nu anuppum
+        notes = {}
+
+    current_end = sub.get("current_end")
+    end_dt = datetime.fromtimestamp(current_end, timezone.utc).replace(tzinfo=None) if current_end else None
+
+    with connection.cursor() as cur:
+        cur.execute(
+            """UPDATE razorpay_subscription
+               SET razorpay_status=%s, current_end=COALESCE(%s, current_end)
+               WHERE razorpay_subscription_id=%s""",
+            (new_status, end_dt, sub_id),
+        )
+        connection.commit()
+
+    # Plan change: pudhu subscription activate aana, pazhayadha cancel pannu
+    prev_id = notes.get("prev_subscription_id")
+    if evt == "subscription.activated" and prev_id and prev_id != sub_id:
+        try:
+            key_id, key_secret = env.get_razorpay_keys(staging)
+            _, code = razorpay_request(
+                "POST", f"subscriptions/{prev_id}/cancel", key_id, key_secret,
+                payload={"cancel_at_cycle_end": 0},
+            )
+            logger.info(f"Cancelled previous subscription {prev_id}, status={code}")
+            with connection.cursor() as cur:
+                cur.execute(
+                    "UPDATE razorpay_subscription SET razorpay_status='CANCELLED' WHERE razorpay_subscription_id=%s",
+                    (prev_id,),
+                )
+                connection.commit()
+        except Exception as err:
+            logger.warning(f"Could not cancel previous subscription {prev_id}: {err}")
