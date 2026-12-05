@@ -102,8 +102,8 @@ def razorpay_request(method, endpoint, key_id, key_secret, payload=None):
         return error_body, e.code
 
 
-def fetch_audiobook_plan(user_id):
-    """Profile API-la irunthu audiobook_plan mattum edukkum."""
+def fetch_profile(user_id):
+    """Profile API-la irunthu user profile (result) edukkum."""
     payload = json.dumps({
         "method": "getprofile",
         "user_id": int(user_id),
@@ -115,8 +115,7 @@ def fetch_audiobook_plan(user_id):
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    result = data.get("result", {}) or {}
-    return result.get("audiobook_plan", {}) or {}
+    return data.get("result", {}) or {}
 
 
 def get_story_id(event):
@@ -206,7 +205,8 @@ def createRazorpaySubscription(event, connection):
             }
 
         # Existing active audiobook plan
-        audiobook_plan = fetch_audiobook_plan(user_id)
+        profile = fetch_profile(user_id)
+        audiobook_plan = profile.get("audiobook_plan", {}) or {}
         current_plan_data = audiobook_plan if audiobook_plan.get("plan_status") == "Active" else None
 
         with connection.cursor() as cur:
@@ -239,6 +239,11 @@ def createRazorpaySubscription(event, connection):
                 "prev_subscription_id": current_razorpay_subscription or "",
             },
         }
+        # Dashboard-la yaar subscribe pannaangannu theriya (empty values add pannathinga)
+        for note_key, profile_key in (("user_name", "name"), ("user_email", "email"), ("user_phone", "phone")):
+            val = str(profile.get(profile_key) or "").strip()
+            if val:
+                options["notes"][note_key] = val[:200]
 
         razorpay_subscription, create_status = razorpay_request(
             "POST", "subscriptions", key_id, key_secret, payload=options
