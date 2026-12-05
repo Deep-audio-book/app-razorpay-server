@@ -57,5 +57,5 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: |
           aws lambda update-function-code \
-            --function-name app-razorpay-prod \
+            --function-name app-razorpay-dev \
             --zip-file fileb://lambda.zip
