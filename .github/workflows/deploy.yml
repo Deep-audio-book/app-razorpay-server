@@ -4,7 +4,8 @@ on:
   push:
     branches:
       - main
-      - develop
+      # - develop        # develop-layum auto deploy venum-na idha uncomment pannunga
+  workflow_dispatch:     # GitHub Actions tab-la irundhu manual-a run panna
 
 jobs:
   deploy:
@@ -17,7 +18,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: "3.14"   # Lambda runtime (Python 3.14)-oda match
 
       # Create deployment package
       - name: Install Dependencies
@@ -25,7 +26,7 @@ jobs:
           mkdir package
           pip install -r requirements.txt -t package
 
-      # Copy all Python files
+      # Copy all Python files (main.py, env.py)
       - name: Copy Project Files
         run: |
           cp *.py package/
@@ -36,6 +37,11 @@ jobs:
           cd package
           zip -r ../lambda.zip .
 
+      # main.py and env.py zip-la irukka nu verify
+      - name: Verify ZIP contents
+        run: |
+          unzip -l lambda.zip | grep -E "main.py|env.py"
+
       # Configure AWS Credentials
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -44,18 +50,12 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ap-south-1
 
-      # Deploy to Development Lambda
-      - name: Deploy Development Lambda
-        if: github.ref == 'refs/heads/develop'
+      # Deploy to Lambda
+      - name: Deploy Lambda
         run: |
           aws lambda update-function-code \
             --function-name app-razorpay-dev \
             --zip-file fileb://lambda.zip
 
-      # Deploy to Production Lambda
-      - name: Deploy Production Lambda
-        if: github.ref == 'refs/heads/main'
-        run: |
-          aws lambda update-function-code \
-            --function-name app-razorpay-dev \
-            --zip-file fileb://lambda.zip
+          aws lambda wait function-updated \
+            --function-name app-razorpay-dev
