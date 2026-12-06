@@ -135,27 +135,46 @@ def parse_body(event):
     return event
 
 
-def find_plan(cur, razorpay_plan_id):
-    """planmaster-la live (razorpay_plan_id) illa test (test_razorpay_plan_id) rendula edhulayum thedum."""
-    cur.execute(
-        """SELECT plan_id, plan_duration FROM planmaster
-           WHERE razorpay_plan_id = %s OR test_razorpay_plan_id = %s
-           LIMIT 1""",
-        (razorpay_plan_id, razorpay_plan_id),
-    )
-    return cur.fetchone()
+PLAN_COLS = "plan_id, plan_duration, status, razorpay_plan_id, test_razorpay_plan_id"
 
 
-def get_total_count(cur, razorpay_plan_id):
+def resolve_plan(cur, plan_input, staging):
     """
-    Billing cycles count (total_count) decide panna.
-    planmaster.plan_duration-la irundhu edukkum.
+    App planmaster.plan_id (1, 2, 3...) anuppum. Server:
+      staging=True  -> planmaster.test_razorpay_plan_id
+      staging=False -> planmaster.razorpay_plan_id
+    Backward compatible: "plan_xxx" (Razorpay plan id) vandha adhaiyum accept pannum.
+    returns dict(plan_id, plan_duration, status, rzp_plan_id) or None
+    """
+    plan_input = str(plan_input).strip()
+
+    if plan_input.startswith("plan_"):
+        cur.execute(
+            f"""SELECT {PLAN_COLS} FROM planmaster
+                WHERE razorpay_plan_id = %s OR test_razorpay_plan_id = %s LIMIT 1""",
+            (plan_input, plan_input),
+        )
+    elif plan_input.isdigit():
+        cur.execute(f"SELECT {PLAN_COLS} FROM planmaster WHERE plan_id = %s LIMIT 1", (int(plan_input),))
+    else:
+        return None
+
+    row = cur.fetchone()
+    if not row:
+        return None
+
+    row["rzp_plan_id"] = row["test_razorpay_plan_id"] if staging else row["razorpay_plan_id"]
+    return row
+
+
+def total_count_for(plan_duration, rzp_plan_id=None):
+    """
+    Billing cycles count (total_count).
     ASSUMPTION: plan_duration number. >= 28 na DAYS (30/90/365), illana MONTHS (1/3/12).
-    Parse aagala-na env-la irukkura QUARTERLY_PLAN_IDS / MONTHLY_PLAN_IDS fallback.
+    Parse aagala-na env-la QUARTERLY_PLAN_IDS / MONTHLY_PLAN_IDS fallback.
     """
     try:
-        plan = find_plan(cur, razorpay_plan_id)
-        n = int(str(plan["plan_duration"]).strip()) if plan else 0
+        n = int(str(plan_duration).strip())
         if n > 0:
             months = round(n / 30) if n >= 28 else n
             if months <= 1:
@@ -166,9 +185,9 @@ def get_total_count(cur, razorpay_plan_id):
     except Exception as err:
         logger.warning(f"plan_duration parse failed: {err}")
 
-    if razorpay_plan_id in env.QUARTERLY_PLANS:
+    if rzp_plan_id in env.QUARTERLY_PLANS:
         return 4
-    if razorpay_plan_id in env.MONTHLY_PLANS:
+    if rzp_plan_id in env.MONTHLY_PLANS:
         return 12
     return 1
 
@@ -192,14 +211,32 @@ def createRazorpaySubscription(event, connection):
 
         key_id, key_secret = env.get_razorpay_keys(staging)
 
-        # Plan Razorpay-la irukka nu validate
-        razorpay_plan, plan_status = razorpay_request("GET", f"plans/{plan_id}", key_id, key_secret)
+        # 1. planmaster-la irundhu staging/live-ku ethamathiri Razorpay plan id edukkurom
+        with connection.cursor() as cur:
+            plan = resolve_plan(cur, plan_id, staging)
+
+        if not plan:
+            return {"statusCode": 404, "body": json.dumps({"status": 0, "message": "Plan not found"})}
+        if int(plan["status"]) != 1:
+            return {"statusCode": 400, "body": json.dumps({"status": 0, "message": "Plan is not active"})}
+
+        rzp_plan_id = plan["rzp_plan_id"]
+        if not rzp_plan_id:
+            env_name = "test_razorpay_plan_id" if staging else "razorpay_plan_id"
+            return {"statusCode": 400, "body": json.dumps({
+                "status": 0,
+                "message": f"planmaster.{env_name} is not set for plan_id={plan['plan_id']}",
+            })}
+        logger.info(f"planmaster plan_id={plan['plan_id']} -> razorpay plan={rzp_plan_id} (staging={staging})")
+
+        # 2. Plan Razorpay-la irukka nu validate
+        razorpay_plan, plan_status = razorpay_request("GET", f"plans/{rzp_plan_id}", key_id, key_secret)
         if plan_status != 200:
             return {
                 "statusCode": 400,
                 "body": json.dumps({
                     "status": 0,
-                    "message": "Plan not found in Razorpay. Check plan_id and environment (staging/live).",
+                    "message": "Plan not found in Razorpay. Check planmaster razorpay ids and environment (staging/live).",
                     "debug": razorpay_plan,
                 }),
             }
@@ -209,8 +246,7 @@ def createRazorpaySubscription(event, connection):
         audiobook_plan = profile.get("audiobook_plan", {}) or {}
         current_plan_data = audiobook_plan if audiobook_plan.get("plan_status") == "Active" else None
 
-        with connection.cursor() as cur:
-            total_count = get_total_count(cur, plan_id)
+        total_count = total_count_for(plan["plan_duration"], rzp_plan_id)
         logger.info(f"total_count={total_count}")
 
         current_razorpay_subscription = None
@@ -230,10 +266,11 @@ def createRazorpaySubscription(event, connection):
                 logger.warning(f"Could not fetch existing subscription: {err}")
 
         options = {
-            "plan_id": plan_id,
+            "plan_id": rzp_plan_id,
             "total_count": total_count,
             "notes": {
                 "user_id": str(user_id),
+                "planmaster_id": str(plan["plan_id"]),
                 "type": "update" if current_razorpay_subscription else "subscription",
                 # Webhook (subscription.activated) varum pothu pazhaya subscription-ah cancel pannum
                 "prev_subscription_id": current_razorpay_subscription or "",
@@ -265,6 +302,8 @@ def createRazorpaySubscription(event, connection):
             "status": 1,
             "subscriptionData": razorpay_subscription,
             "planData": razorpay_plan,
+            "planmasterId": plan["plan_id"],
+            "razorpayPlanId": rzp_plan_id,
         }
 
     except Exception as error:
@@ -279,9 +318,8 @@ def startRazorpaySubscription(event, connection):
     """
     try:
         user_id = event["user_id"]
-        r_plan_id = event["plan_id"]  # Razorpay plan ID
+        plan_input = event["plan_id"]  # planmaster.plan_id (illa pazhaya "plan_xxx" Razorpay id)
         razorpay_subscription_id = event["razorpay_subscription_id"]
-        razorpay_plan_id = event["razorpay_plan_id"]
         staging = event.get("staging", False)
 
         # Signature verify (client-ah nambakoodathu)
@@ -295,10 +333,12 @@ def startRazorpaySubscription(event, connection):
                 return {"status": 0, "message": "Invalid signature"}
 
         with connection.cursor() as cur:
-            plan_result = find_plan(cur, r_plan_id)
+            plan_result = resolve_plan(cur, plan_input, staging)
             if not plan_result:
                 return {"status": 0, "message": "Plan not found"}
             plan_id = plan_result["plan_id"]
+            # app anuppina value irundha adhu, illana planmaster-la irundhu
+            razorpay_plan_id = event.get("razorpay_plan_id") or plan_result["rzp_plan_id"]
 
             # Duplicate insert avoid (app retry / webhook already created)
             cur.execute(
