@@ -1,3 +1,6 @@
+"""
+
+"""
 import json
 import base64
 import hmac
@@ -58,7 +61,7 @@ def api(event, context):
             "startRazorpaySubscription":  startRazorpaySubscription,
             "cancelRazorpaySubscription": cancelRazorpaySubscription,
             "getRazorpayStatus":          getRazorpayStatus,
-            # Rental (single book)
+            # Rental (one or more books)
             "createRentalOrder":          createRentalOrder,
             "verifyRentalPayment":        verifyRentalPayment,
             # Access
@@ -124,6 +127,18 @@ def get_story_id(event):
     if not sid:
         raise KeyError("story_id")
     return sid
+
+
+def get_platform(data):
+    """'web' illa 'app'. Anuppala-na 'app' (pazhaya app versions-kaaga)."""
+    platform = str(data.get("platform") or "app").strip().lower()
+    if platform not in ("web", "app"):
+        raise ValueError("platform must be 'web' or 'app'")
+    return platform
+
+
+def to_paise(price_inr):
+    return int((Decimal(str(price_inr)) * 100).to_integral_value())
 
 
 def parse_body(event):
@@ -201,8 +216,9 @@ def createRazorpaySubscription(event, connection):
         staging = body.get("staging", False)
         user_id = body.get("user_id")
         plan_id = body.get("plan_id")
+        platform = get_platform(body)
 
-        logger.info(f"createSubscription staging={staging}, user_id={user_id}, plan_id={plan_id}")
+        logger.info(f"createSubscription staging={staging}, user_id={user_id}, plan_id={plan_id}, platform={platform}")
 
         if not plan_id:
             return {"statusCode": 400, "body": json.dumps({"status": 0, "message": "plan_id is required"})}
@@ -271,6 +287,7 @@ def createRazorpaySubscription(event, connection):
             "notes": {
                 "user_id": str(user_id),
                 "planmaster_id": str(plan["plan_id"]),
+                "platform": platform,
                 "type": "update" if current_razorpay_subscription else "subscription",
                 # Webhook (subscription.activated) varum pothu pazhaya subscription-ah cancel pannum
                 "prev_subscription_id": current_razorpay_subscription or "",
@@ -321,6 +338,7 @@ def startRazorpaySubscription(event, connection):
         plan_input = event["plan_id"]  # planmaster.plan_id (illa pazhaya "plan_xxx" Razorpay id)
         razorpay_subscription_id = event["razorpay_subscription_id"]
         staging = event.get("staging", False)
+        platform = get_platform(event)
 
         # Signature verify (client-ah nambakoodathu)
         if env.REQUIRE_SUB_SIGNATURE:
@@ -348,9 +366,9 @@ def startRazorpaySubscription(event, connection):
             if not cur.fetchone():
                 cur.execute(
                     """INSERT INTO razorpay_subscription
-                       (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, razorpay_status)
-                       VALUES (%s, %s, %s, %s, %s)""",
-                    (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, "START"),
+                       (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, razorpay_status, platform)
+                       VALUES (%s, %s, %s, %s, %s, %s)""",
+                    (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, "START", platform),
                 )
             connection.commit()
 
@@ -434,54 +452,77 @@ def getRazorpayStatus(event, connection):
 
 
 # ═════════════════════════════════════════════════════════
-#  RENTAL (single book, one-time payment -> Orders API)
+#  RENTAL (one or more books, one payment -> Orders API)
 # ═════════════════════════════════════════════════════════
 def createRentalOrder(event, connection):
+    """
+    Oru book illa pala books - rendukkum idhe method.
+    Input: {"method": "createRentalOrder", "user_id": 1,
+            "story_id": "10,11", "platform": "web", "staging": true}
+    """
     try:
         user_id = event["user_id"]
-        story_id = get_story_id(event)
+        raw_ids = get_story_id(event)  # 10 illa "10,11,15"
+        platform = get_platform(event)
         staging = event.get("staging", False)
+
+        story_ids = [int(s) for s in str(raw_ids).split(",") if s.strip()]
+        story_ids = list(dict.fromkeys(story_ids))  # duplicates remove
+        if not story_ids:
+            return {"status": 0, "message": "story_id is required"}
+        if len(story_ids) > 50:
+            return {"status": 0, "message": "Maximum 50 items"}
+
         key_id, key_secret = env.get_razorpay_keys(staging)
+        items, unavailable, already_rented = [], [], []
 
         with connection.cursor() as cur:
-            # Already active rental irundha marubadiyum pay panna vendam
-            cur.execute(
-                """SELECT expires_at FROM book_rentals
-                   WHERE user_id=%s AND story_id=%s AND status='PAID' AND expires_at > %s
-                   ORDER BY expires_at DESC LIMIT 1""",
-                (user_id, story_id, utcnow()),
-            )
-            active = cur.fetchone()
-            if active:
-                return {"status": 0, "message": "Book already rented", "expires_at": fmt(active["expires_at"])}
+            for story_id in story_ids:
+                if get_active_rental(connection, user_id, story_id):
+                    already_rented.append(story_id)
+                    continue
+                # Price SERVER-la irundhu thaan
+                cur.execute(
+                    "SELECT rent_price_inr, rent_days FROM storymaster WHERE story_id=%s",
+                    (story_id,),
+                )
+                book = cur.fetchone()
+                if not book or book.get("rent_price_inr") is None:
+                    unavailable.append(story_id)
+                    continue
+                items.append({
+                    "story_id": story_id,
+                    "amount_paise": to_paise(book["rent_price_inr"]),
+                    "rent_days": int(book.get("rent_days") or env.DEFAULT_RENT_DAYS),
+                })
 
-            # Price SERVER-la irundhu (client amount nambakoodathu)
-            cur.execute("SELECT rent_price_inr, rent_days FROM storymaster WHERE story_id=%s", (story_id,))
-            book = cur.fetchone()
-            if not book or book.get("rent_price_inr") is None:
-                return {"status": 0, "message": "Book not available for rent"}
+            # Edhavadhu problem irundha user cart-ah sari pannattum
+            if unavailable or already_rented:
+                return {"status": 0, "message": "Some items cannot be rented",
+                        "unavailable": unavailable, "already_rented": already_rented}
 
-            amount_paise = int((Decimal(str(book["rent_price_inr"])) * 100).to_integral_value())
-            rent_days = int(book.get("rent_days") or env.DEFAULT_RENT_DAYS)
+            total_paise = sum(i["amount_paise"] for i in items)
 
             order, code = razorpay_request("POST", "orders", key_id, key_secret, {
-                "amount": amount_paise,
+                "amount": total_paise,
                 "currency": "INR",
-                "receipt": f"rent_{user_id}_{story_id}"[:40],
-                "notes": {"user_id": str(user_id), "story_id": str(story_id), "type": "rental"},
+                "receipt": f"rent_{user_id}_{int(datetime.now(timezone.utc).timestamp())}"[:40],
+                "notes": {"user_id": str(user_id), "type": "rental", "platform": platform},
             })
             if code != 200:
                 return {"status": 0, "message": "Order creation failed", "debug": order}
 
-            cur.execute(
+            # Ovvoru book-kum oru row, ellathukum same order_id
+            cur.executemany(
                 """INSERT INTO book_rentals
-                   (user_id, story_id, razorpay_order_id, amount_paise, rent_days)
-                   VALUES (%s,%s,%s,%s,%s)""",
-                (user_id, story_id, order["id"], amount_paise, rent_days),
+                   (user_id, story_id, razorpay_order_id, amount_paise, rent_days, platform)
+                   VALUES (%s,%s,%s,%s,%s,%s)""",
+                [(user_id, i["story_id"], order["id"], i["amount_paise"], i["rent_days"], platform)
+                 for i in items],
             )
             connection.commit()
 
-        return {"status": 1, "order": order, "rent_days": rent_days}
+        return {"status": 1, "order": order, "total_amount_paise": total_paise, "items": items}
 
     except KeyError as e:
         return {"status": 0, "message": f"{e.args[0]} is required"}
@@ -508,6 +549,7 @@ def mark_rental_paid(connection, order_id, payment_id):
 
 
 def verifyRentalPayment(event, connection):
+    """Oru book / pala books rendukkum."""
     try:
         order_id = event["razorpay_order_id"]
         payment_id = event["razorpay_payment_id"]
@@ -522,13 +564,18 @@ def verifyRentalPayment(event, connection):
 
         with connection.cursor() as cur:
             cur.execute(
-                "SELECT status, expires_at FROM book_rentals WHERE razorpay_order_id=%s", (order_id,)
+                "SELECT story_id, status, expires_at FROM book_rentals WHERE razorpay_order_id=%s",
+                (order_id,),
             )
-            row = cur.fetchone()
-        if not row or row["status"] != "PAID":
+            rows = cur.fetchall()
+        if not rows or any(r["status"] != "PAID" for r in rows):
             return {"status": 0, "message": "Rental not found"}
 
-        return {"status": 1, "expires_at": fmt(row["expires_at"])}
+        return {
+            "status": 1,
+            "expires_at": fmt(rows[0]["expires_at"]),  # pazhaya app-kaaga
+            "items": [{"story_id": r["story_id"], "expires_at": fmt(r["expires_at"])} for r in rows],
+        }
 
     except KeyError as e:
         return {"status": 0, "message": f"{e.args[0]} is required"}
@@ -600,7 +647,8 @@ def getAudioUrl(event, connection):
             return {"status": 0, "message": "No active subscription or rental"}
 
         with connection.cursor() as cur:
-            cur.execute("SELECT audio_s3_key FROM storymaster WHERE story_id=%s  -- TODO: audio episode table-ku maathanum", (story_id,))
+            # TODO: audio episode table-ku maathanum
+            cur.execute("SELECT audio_s3_key FROM storymaster WHERE story_id=%s", (story_id,))
             book = cur.fetchone()
         if not book or not book.get("audio_s3_key"):
             return {"status": 0, "message": "Audio not found"}
