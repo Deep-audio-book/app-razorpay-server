@@ -152,7 +152,7 @@ def get_platform(data):
 
 
 # storymaster price columns (unga column names vera-na inga mattum maathunga)
-PRICE_COLUMNS = {"INR": "rent_price_inr", "USD": "rent_price_usd"}
+PRICE_COLUMNS = {"INR": "price_inr", "USD": "price_usd"}
 
 
 def get_currency(data):
