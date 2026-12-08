@@ -1,5 +1,19 @@
 """
-
+DB changes (deploy panradhukku munnadi oru thadava run pannunga):
+  ALTER TABLE razorpay_subscription ADD COLUMN platform VARCHAR(10) NULL;
+  ALTER TABLE book_rentals          ADD COLUMN platform VARCHAR(10) NULL;
+  ALTER TABLE book_rentals ADD COLUMN currency CHAR(3) NOT NULL DEFAULT 'INR';
+  ALTER TABLE book_rentals
+    DROP INDEX uq_order_id, DROP INDEX uq_payment_id,
+    ADD UNIQUE KEY uq_order_story (razorpay_order_id, story_id),
+    ADD UNIQUE KEY uq_payment_story (razorpay_payment_id, story_id);
+  -- index ALTER already run pannitinga-na marubadiyum vendam
+  ALTER TABLE planmaster
+    ADD COLUMN razorpay_plan_id_usd VARCHAR(50) NULL,
+    ADD COLUMN test_razorpay_plan_id_usd VARCHAR(50) NULL;
+  ALTER TABLE razorpay_subscription
+    ADD COLUMN currency CHAR(3) NULL,
+    ADD COLUMN amount INT NULL;  -- paise / cents
 """
 import json
 import base64
@@ -137,6 +151,17 @@ def get_platform(data):
     return platform
 
 
+# storymaster price columns (unga column names vera-na inga mattum maathunga)
+PRICE_COLUMNS = {"INR": "rent_price_inr", "USD": "rent_price_usd"}
+
+
+def get_currency(data):
+    currency = str(data.get("currency") or "INR").strip().upper()
+    if currency not in PRICE_COLUMNS:
+        raise ValueError("currency must be 'INR' or 'USD'")
+    return currency
+
+
 def to_paise(price_inr):
     return int((Decimal(str(price_inr)) * 100).to_integral_value())
 
@@ -150,14 +175,20 @@ def parse_body(event):
     return event
 
 
-PLAN_COLS = "plan_id, plan_duration, status, razorpay_plan_id, test_razorpay_plan_id"
+# (currency, staging) -> planmaster column
+PLAN_ID_COLUMNS = {
+    ("INR", False): "razorpay_plan_id",
+    ("INR", True):  "test_razorpay_plan_id",
+    ("USD", False): "razorpay_plan_id_usd",
+    ("USD", True):  "test_razorpay_plan_id_usd",
+}
+PLAN_COLS = "plan_id, plan_duration, status, " + ", ".join(PLAN_ID_COLUMNS.values())
 
 
-def resolve_plan(cur, plan_input, staging):
+def resolve_plan(cur, plan_input, staging, currency="INR"):
     """
     App planmaster.plan_id (1, 2, 3...) anuppum. Server:
-      staging=True  -> planmaster.test_razorpay_plan_id
-      staging=False -> planmaster.razorpay_plan_id
+      currency + staging vechu PLAN_ID_COLUMNS-la irundhu column edukkum
     Backward compatible: "plan_xxx" (Razorpay plan id) vandha adhaiyum accept pannum.
     returns dict(plan_id, plan_duration, status, rzp_plan_id) or None
     """
@@ -166,8 +197,8 @@ def resolve_plan(cur, plan_input, staging):
     if plan_input.startswith("plan_"):
         cur.execute(
             f"""SELECT {PLAN_COLS} FROM planmaster
-                WHERE razorpay_plan_id = %s OR test_razorpay_plan_id = %s LIMIT 1""",
-            (plan_input, plan_input),
+                WHERE %s IN ({", ".join(PLAN_ID_COLUMNS.values())}) LIMIT 1""",
+            (plan_input,),
         )
     elif plan_input.isdigit():
         cur.execute(f"SELECT {PLAN_COLS} FROM planmaster WHERE plan_id = %s LIMIT 1", (int(plan_input),))
@@ -178,7 +209,7 @@ def resolve_plan(cur, plan_input, staging):
     if not row:
         return None
 
-    row["rzp_plan_id"] = row["test_razorpay_plan_id"] if staging else row["razorpay_plan_id"]
+    row["rzp_plan_id"] = row[PLAN_ID_COLUMNS[(currency, bool(staging))]]
     return row
 
 
@@ -217,6 +248,7 @@ def createRazorpaySubscription(event, connection):
         user_id = body.get("user_id")
         plan_id = body.get("plan_id")
         platform = get_platform(body)
+        currency = get_currency(body)
 
         logger.info(f"createSubscription staging={staging}, user_id={user_id}, plan_id={plan_id}, platform={platform}")
 
@@ -229,7 +261,7 @@ def createRazorpaySubscription(event, connection):
 
         # 1. planmaster-la irundhu staging/live-ku ethamathiri Razorpay plan id edukkurom
         with connection.cursor() as cur:
-            plan = resolve_plan(cur, plan_id, staging)
+            plan = resolve_plan(cur, plan_id, staging, currency)
 
         if not plan:
             return {"statusCode": 404, "body": json.dumps({"status": 0, "message": "Plan not found"})}
@@ -238,7 +270,7 @@ def createRazorpaySubscription(event, connection):
 
         rzp_plan_id = plan["rzp_plan_id"]
         if not rzp_plan_id:
-            env_name = "test_razorpay_plan_id" if staging else "razorpay_plan_id"
+            env_name = PLAN_ID_COLUMNS[(currency, bool(staging))]
             return {"statusCode": 400, "body": json.dumps({
                 "status": 0,
                 "message": f"planmaster.{env_name} is not set for plan_id={plan['plan_id']}",
@@ -256,6 +288,12 @@ def createRazorpaySubscription(event, connection):
                     "debug": razorpay_plan,
                 }),
             }
+
+        # Thappana currency plan id DB-la irundha thadukka
+        if razorpay_plan.get("item", {}).get("currency") != currency:
+            return {"statusCode": 400, "body": json.dumps({
+                "status": 0, "message": f"Razorpay plan currency is not {currency}",
+            })}
 
         # Existing active audiobook plan
         profile = fetch_profile(user_id)
@@ -288,6 +326,7 @@ def createRazorpaySubscription(event, connection):
                 "user_id": str(user_id),
                 "planmaster_id": str(plan["plan_id"]),
                 "platform": platform,
+                "currency": currency,
                 "type": "update" if current_razorpay_subscription else "subscription",
                 # Webhook (subscription.activated) varum pothu pazhaya subscription-ah cancel pannum
                 "prev_subscription_id": current_razorpay_subscription or "",
@@ -339,6 +378,7 @@ def startRazorpaySubscription(event, connection):
         razorpay_subscription_id = event["razorpay_subscription_id"]
         staging = event.get("staging", False)
         platform = get_platform(event)
+        currency = get_currency(event)
 
         # Signature verify (client-ah nambakoodathu)
         if env.REQUIRE_SUB_SIGNATURE:
@@ -351,7 +391,7 @@ def startRazorpaySubscription(event, connection):
                 return {"status": 0, "message": "Invalid signature"}
 
         with connection.cursor() as cur:
-            plan_result = resolve_plan(cur, plan_input, staging)
+            plan_result = resolve_plan(cur, plan_input, staging, currency)
             if not plan_result:
                 return {"status": 0, "message": "Plan not found"}
             plan_id = plan_result["plan_id"]
@@ -366,9 +406,9 @@ def startRazorpaySubscription(event, connection):
             if not cur.fetchone():
                 cur.execute(
                     """INSERT INTO razorpay_subscription
-                       (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, razorpay_status, platform)
-                       VALUES (%s, %s, %s, %s, %s, %s)""",
-                    (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, "START", platform),
+                       (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, razorpay_status, platform, currency)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                    (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, "START", platform, currency),
                 )
             connection.commit()
 
@@ -458,12 +498,14 @@ def createRentalOrder(event, connection):
     """
     Oru book illa pala books - rendukkum idhe method.
     Input: {"method": "createRentalOrder", "user_id": 1,
-            "story_id": "10,11", "platform": "web", "staging": true}
+            "story_id": "10,11", "platform": "web", "currency": "INR", "staging": true}
     """
     try:
         user_id = event["user_id"]
         raw_ids = get_story_id(event)  # 10 illa "10,11,15"
         platform = get_platform(event)
+        currency = get_currency(event)
+        price_col = PRICE_COLUMNS[currency]  # fixed list-la irundhu, so safe
         staging = event.get("staging", False)
 
         story_ids = [int(s) for s in str(raw_ids).split(",") if s.strip()]
@@ -483,16 +525,16 @@ def createRentalOrder(event, connection):
                     continue
                 # Price SERVER-la irundhu thaan
                 cur.execute(
-                    "SELECT rent_price_inr, rent_days FROM storymaster WHERE story_id=%s",
+                    f"SELECT {price_col} AS price, rent_days FROM storymaster WHERE story_id=%s",
                     (story_id,),
                 )
                 book = cur.fetchone()
-                if not book or book.get("rent_price_inr") is None:
+                if not book or not book.get("price") or book["price"] <= 0:
                     unavailable.append(story_id)
                     continue
                 items.append({
                     "story_id": story_id,
-                    "amount_paise": to_paise(book["rent_price_inr"]),
+                    "amount_paise": to_paise(book["price"]),
                     "rent_days": int(book.get("rent_days") or env.DEFAULT_RENT_DAYS),
                 })
 
@@ -505,7 +547,7 @@ def createRentalOrder(event, connection):
 
             order, code = razorpay_request("POST", "orders", key_id, key_secret, {
                 "amount": total_paise,
-                "currency": "INR",
+                "currency": currency,
                 "receipt": f"rent_{user_id}_{int(datetime.now(timezone.utc).timestamp())}"[:40],
                 "notes": {"user_id": str(user_id), "type": "rental", "platform": platform},
             })
@@ -515,14 +557,14 @@ def createRentalOrder(event, connection):
             # Ovvoru book-kum oru row, ellathukum same order_id
             cur.executemany(
                 """INSERT INTO book_rentals
-                   (user_id, story_id, razorpay_order_id, amount_paise, rent_days, platform)
-                   VALUES (%s,%s,%s,%s,%s,%s)""",
-                [(user_id, i["story_id"], order["id"], i["amount_paise"], i["rent_days"], platform)
+                   (user_id, story_id, razorpay_order_id, amount_paise, rent_days, platform, currency)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                [(user_id, i["story_id"], order["id"], i["amount_paise"], i["rent_days"], platform, currency)
                  for i in items],
             )
             connection.commit()
 
-        return {"status": 1, "order": order, "total_amount_paise": total_paise, "items": items}
+        return {"status": 1, "order": order, "total_amount_paise": total_paise, "currency": currency, "items": items}
 
     except KeyError as e:
         return {"status": 0, "message": f"{e.args[0]} is required"}
@@ -739,6 +781,15 @@ def handle_subscription_event(connection, payload, evt, staging):
                WHERE razorpay_subscription_id=%s""",
             (new_status, end_dt, sub_id),
         )
+        # Actual-ah charge aana amount / currency (Razorpay payment-la irundhu)
+        if evt == "subscription.charged":
+            payment = payload["payload"].get("payment", {}).get("entity", {})
+            if payment:
+                cur.execute(
+                    """UPDATE razorpay_subscription SET amount=%s, currency=%s
+                       WHERE razorpay_subscription_id=%s""",
+                    (payment.get("amount"), payment.get("currency"), sub_id),
+                )
         connection.commit()
 
     # Plan change: pudhu subscription activate aana, pazhayadha cancel pannu
