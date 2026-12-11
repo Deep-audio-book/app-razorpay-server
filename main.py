@@ -778,9 +778,10 @@ def getRazorpayStatus(event, connection):
 
 def createRentalOrder(event, connection):
     """
-    Create a Razorpay order for one or multiple rental books.
+    Create a Razorpay order for one or multiple rental stories.
 
-    - One razorpay_order row for all selected books.
+    - One razorpay_order row for all selected stories.
+    - story_ids stored as a JSON array in the database.
     - Amount stored in rupees in the database.
     - Razorpay order amount sent in paise.
     - No book_rentals entries until payment is verified successful.
@@ -793,11 +794,14 @@ def createRentalOrder(event, connection):
         price_col = PRICE_COLUMNS[currency]
         staging = event.get("staging", False)
 
+        # Parse comma-separated story IDs.
         story_ids = [
             int(s.strip())
             for s in str(raw_ids).split(",")
             if s.strip()
         ]
+
+        # Remove duplicate story IDs while preserving order.
         story_ids = list(dict.fromkeys(story_ids))
 
         if not story_ids:
@@ -819,7 +823,10 @@ def createRentalOrder(event, connection):
         already_rented = []
 
         with connection.cursor() as cur:
+
+            # Validate all requested stories.
             for story_id in story_ids:
+
                 if get_active_rental(connection, user_id, story_id):
                     already_rented.append(story_id)
                     continue
@@ -858,6 +865,8 @@ def createRentalOrder(event, connection):
                     ),
                 })
 
+            # Reject the request if any story is unavailable
+            # or already rented.
             if unavailable or already_rented:
                 return {
                     "status": 0,
@@ -872,16 +881,21 @@ def createRentalOrder(event, connection):
                     "message": "No valid rental items found",
                 }
 
+            # Calculate total amount.
             total_paise = sum(
                 item["amount_paise"] for item in items
             )
-            total_rupees = Decimal(total_paise) / Decimal("100")
+
+            total_rupees = (
+                Decimal(total_paise) / Decimal("100")
+            )
 
             receipt = (
                 f"rent_{user_id}_"
                 f"{int(datetime.now(timezone.utc).timestamp())}"
             )[:40]
 
+            # Create Razorpay order.
             order, code = razorpay_request(
                 "POST",
                 "orders",
@@ -906,10 +920,13 @@ def createRentalOrder(event, connection):
                     "debug": order,
                 }
 
-            book_ids = ",".join(
-                str(item["story_id"]) for item in items
-            )
+            # Store story IDs as a valid JSON array.
+            # Example: [9, 2, 3]
+            story_ids_json = json.dumps([
+                item["story_id"] for item in items
+            ])
 
+            # Store individual rental details in the payload.
             payload = {
                 "items": items,
                 "rent_days": {
@@ -918,13 +935,14 @@ def createRentalOrder(event, connection):
                 },
             }
 
+            # Insert the order into the database.
             cur.execute(
                 """
                 INSERT INTO razorpay_order (
                     user_id,
                     razorpay_order_id,
                     razorpay_payment_id,
-                    book_ids,
+                    story_ids,
                     amount,
                     currency,
                     razorpay_status,
@@ -944,10 +962,10 @@ def createRentalOrder(event, connection):
                 (
                     user_id,
                     order["id"],
-                    book_ids,
+                    story_ids_json,
                     total_rupees,
                     currency,
-                    order.get("status", "START"),
+                    order.get("status", "created"),
                     "created",
                     "rental",
                     order.get("receipt", receipt),
