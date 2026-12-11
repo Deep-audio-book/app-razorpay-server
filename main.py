@@ -58,7 +58,7 @@ def api(event, context):
         routes = {
             # Subscription
             "createRazorpaySubscription": createRazorpaySubscription,
-            "startRazorpaySubscription":  startRazorpaySubscription,
+            # "startRazorpaySubscription":  startRazorpaySubscription,
             "cancelRazorpaySubscription": cancelRazorpaySubscription,
             "getRazorpayStatus":          getRazorpayStatus,
             # Rental (one or more books)
@@ -230,193 +230,249 @@ def total_count_for(plan_duration, rzp_plan_id=None):
 def createRazorpaySubscription(event, connection):
     try:
         body = parse_body(event)
+
         staging = body.get("staging", False)
         user_id = body.get("user_id")
-        plan_id = body.get("plan_id")
+        plan_input = body.get("plan_id")
         platform = get_platform(body)
         currency = get_currency(body)
 
-        logger.info(f"createSubscription staging={staging}, user_id={user_id}, plan_id={plan_id}, platform={platform}")
+        logger.info(
+            "createSubscription staging=%s user_id=%s "
+            "plan_id=%s platform=%s",
+            staging, user_id, plan_input, platform
+        )
 
-        if not plan_id:
-            return {"statusCode": 400, "body": json.dumps({"status": 0, "message": "plan_id is required"})}
+        if not plan_input:
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": "plan_id is required",
+                }),
+            }
+
         if not user_id:
-            return {"statusCode": 400, "body": json.dumps({"status": 0, "message": "user_id is required"})}
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": "user_id is required",
+                }),
+            }
 
         key_id, key_secret = env.get_razorpay_keys(staging)
 
-        # 1. planmaster-la irundhu staging/live-ku ethamathiri Razorpay plan id edukkurom
+        # 1. Resolve the local plan.
         with connection.cursor() as cur:
-            plan = resolve_plan(cur, plan_id, staging, currency)
+            plan = resolve_plan(
+                cur, plan_input, staging, currency
+            )
 
         if not plan:
-            return {"statusCode": 404, "body": json.dumps({"status": 0, "message": "Plan not found"})}
+            return {
+                "statusCode": 404,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": "Plan not found",
+                }),
+            }
+
         if int(plan["status"]) != 1:
-            return {"statusCode": 400, "body": json.dumps({"status": 0, "message": "Plan is not active"})}
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": "Plan is not active",
+                }),
+            }
 
-        rzp_plan_id = plan["rzp_plan_id"]
-        if not rzp_plan_id:
-            env_name = PLAN_ID_COLUMNS[(currency, bool(staging))]
-            return {"statusCode": 400, "body": json.dumps({
-                "status": 0,
-                "message": f"planmaster.{env_name} is not set for plan_id={plan['plan_id']}",
-            })}
-        logger.info(f"planmaster plan_id={plan['plan_id']} -> razorpay plan={rzp_plan_id} (staging={staging})")
+        plan_id = plan["plan_id"]
+        razorpay_plan_id = plan["rzp_plan_id"]
 
-        # 2. Plan Razorpay-la irukka nu validate
-        razorpay_plan, plan_status = razorpay_request("GET", f"plans/{rzp_plan_id}", key_id, key_secret)
+        if not razorpay_plan_id:
+            env_name = PLAN_ID_COLUMNS[
+                (currency, bool(staging))
+            ]
+
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": (
+                        f"planmaster.{env_name} is not set "
+                        f"for plan_id={plan_id}"
+                    ),
+                }),
+            }
+
+        # 2. Validate the Razorpay plan.
+        razorpay_plan, plan_status = razorpay_request(
+            "GET",
+            f"plans/{razorpay_plan_id}",
+            key_id,
+            key_secret,
+        )
+
         if plan_status != 200:
             return {
                 "statusCode": 400,
                 "body": json.dumps({
                     "status": 0,
-                    "message": "Plan not found in Razorpay. Check planmaster razorpay ids and environment (staging/live).",
+                    "message": (
+                        "Plan not found in Razorpay. "
+                        "Check plan ID and environment."
+                    ),
                     "debug": razorpay_plan,
                 }),
             }
 
-        # Thappana currency plan id DB-la irundha thadukka
-        if razorpay_plan.get("item", {}).get("currency") != currency:
-            return {"statusCode": 400, "body": json.dumps({
-                "status": 0, "message": f"Razorpay plan currency is not {currency}",
-            })}
+        item = razorpay_plan.get("item", {})
 
-        # Existing active audiobook plan
-        profile = fetch_profile(user_id)
-        audiobook_plan = profile.get("audiobook_plan", {}) or {}
-        current_plan_data = audiobook_plan if audiobook_plan.get("plan_status") == "Active" else None
+        if item.get("currency") != currency:
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": (
+                        f"Razorpay plan currency is not {currency}"
+                    ),
+                }),
+            }
 
-        total_count = total_count_for(plan["plan_duration"], rzp_plan_id)
-        logger.info(f"total_count={total_count}")
+        # Razorpay plan amount is in paise.
+        amount_paise = item.get("amount")
+
+        if amount_paise is None:
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "status": 0,
+                    "message": "Razorpay plan amount is missing",
+                }),
+            }
+
+        # Database amount should be stored in rupees.
+        amount_rupees = (
+            Decimal(str(amount_paise)) / Decimal("100")
+        )
+
+        # 3. Check the user's current subscription.
+        profile = fetch_profile(user_id) or {}
+
+        audiobook_plan = (
+            profile.get("audiobook_plan") or {}
+        )
+
+        current_plan_data = (
+            audiobook_plan
+            if audiobook_plan.get("plan_status") == "Active"
+            else None
+        )
+
+        total_count = total_count_for(
+            plan["plan_duration"],
+            razorpay_plan_id,
+        )
 
         current_razorpay_subscription = None
         existing_sub_id = None
+
         if current_plan_data:
             existing_sub_id = (
-                current_plan_data.get("razorpay_subscription_id")
+                current_plan_data.get(
+                    "razorpay_subscription_id"
+                )
                 or current_plan_data.get("original_order_id")
             )
 
         if existing_sub_id:
             try:
-                sub, sub_status = razorpay_request("GET", f"subscriptions/{existing_sub_id}", key_id, key_secret)
-                if sub_status == 200 and sub.get("status") == "active":
-                    current_razorpay_subscription = sub["id"]
-            except Exception as err:
-                logger.warning(f"Could not fetch existing subscription: {err}")
+                existing_sub, existing_status = razorpay_request(
+                    "GET",
+                    f"subscriptions/{existing_sub_id}",
+                    key_id,
+                    key_secret,
+                )
 
+                if (
+                    existing_status == 200
+                    and existing_sub.get("status") == "active"
+                ):
+                    current_razorpay_subscription = (
+                        existing_sub["id"]
+                    )
+
+            except Exception as err:
+                logger.warning(
+                    "Could not fetch existing subscription: %s",
+                    err,
+                )
+
+        # 4. Create the Razorpay subscription.
         options = {
-            "plan_id": rzp_plan_id,
+            "plan_id": razorpay_plan_id,
             "total_count": total_count,
             "notes": {
                 "user_id": str(user_id),
-                "planmaster_id": str(plan["plan_id"]),
+                "planmaster_id": str(plan_id),
                 "platform": platform,
                 "currency": currency,
-                "type": "update" if current_razorpay_subscription else "subscription",
-                # Webhook (subscription.activated) varum pothu pazhaya subscription-ah cancel pannum
-                "prev_subscription_id": current_razorpay_subscription or "",
+                "type": (
+                    "update"
+                    if current_razorpay_subscription
+                    else "subscription"
+                ),
+                "prev_subscription_id": (
+                    current_razorpay_subscription or ""
+                ),
             },
         }
-        # Dashboard-la yaar subscribe pannaangannu theriya (empty values add pannathinga)
-        for note_key, profile_key in (("user_name", "name"), ("user_email", "email"), ("user_phone", "phone")):
-            val = str(profile.get(profile_key) or "").strip()
-            if val:
-                options["notes"][note_key] = val[:200]
 
-        razorpay_subscription, create_status = razorpay_request(
-            "POST", "subscriptions", key_id, key_secret, payload=options
+        for note_key, profile_key in (
+            ("user_name", "name"),
+            ("user_email", "email"),
+            ("user_phone", "phone"),
+        ):
+            value = str(profile.get(profile_key) or "").strip()
+
+            if value:
+                options["notes"][note_key] = value[:200]
+
+        subscription, create_status = razorpay_request(
+            "POST",
+            "subscriptions",
+            key_id,
+            key_secret,
+            payload=options,
         )
-        if create_status != 200:
+
+        if create_status not in (200, 201):
             return {
                 "statusCode": 400,
                 "body": json.dumps({
                     "status": 0,
-                    "message": "Subscription creation failed.",
-                    "debug": razorpay_subscription,
+                    "message": "Subscription creation failed",
+                    "debug": subscription,
                 }),
             }
 
-        # Response-ah "body"-kulla wrap panna koodathu
-        return {
-            "statusCode": 200,
-            "headers": {"Content-Type": "application/json"},
-            "status": 1,
-            "subscriptionData": razorpay_subscription,
-            "planData": razorpay_plan,
-            "planmasterId": plan["plan_id"],
-            "razorpayPlanId": rzp_plan_id,
-        }
+        razorpay_subscription_id = subscription["id"]
 
-    except Exception as error:
-        logger.error(f"createRazorpaySubscription error: {error}")
-        return {"statusCode": 500, "body": json.dumps({"status": 0, "message": str(error)})}
+        # 5. Prepare current_end from Razorpay's Unix timestamp.
+        current_end = subscription.get("current_end")
 
+        if current_end:
+            current_end = datetime.fromtimestamp(
+                int(current_end),
+                tz=timezone.utc,
+            ).replace(tzinfo=None)
 
+        # Save the actual response and returned subscription status.
+        payload_json = json.dumps(subscription)
 
-def startRazorpaySubscription(event, connection):
-    """
-    Save one Razorpay subscription record.
-
-    Important:
-    This method saves the subscription record.
-    It does not assume that payment has succeeded merely
-    because a subscription ID exists.
-    """
-    try:
-        user_id = event["user_id"]
-        plan_input = event["plan_id"]
-        razorpay_subscription_id = event["razorpay_subscription_id"]
-        staging = event.get("staging", False)
-        platform = get_platform(event)
-        currency = get_currency(event)
-
-        # Verify checkout signature when required.
-        if env.REQUIRE_SUB_SIGNATURE:
-            payment_id = event.get("razorpay_payment_id")
-            signature = event.get("razorpay_signature")
-
-            if not payment_id or not signature:
-                return {
-                    "status": 0,
-                    "message": (
-                        "razorpay_payment_id and "
-                        "razorpay_signature are required"
-                    ),
-                }
-
-            _, key_secret = env.get_razorpay_keys(staging)
-
-            if not verify_signature(
-                f"{payment_id}|{razorpay_subscription_id}",
-                signature,
-                key_secret,
-            ):
-                return {
-                    "status": 0,
-                    "message": "Invalid signature",
-                }
-
+        # 6. Insert one database row per subscription.
         with connection.cursor() as cur:
-            plan_result = resolve_plan(
-                cur, plan_input, staging, currency
-            )
-
-            if not plan_result:
-                return {
-                    "status": 0,
-                    "message": "Plan not found",
-                }
-
-            plan_id = plan_result["plan_id"]
-
-            # Prefer the server-resolved Razorpay plan ID.
-            razorpay_plan_id = plan_result["rzp_plan_id"]
-
-            # Use the plan's server-side amount.
-            amount = plan_result.get("amount")
-
-            # Avoid duplicate rows during retries.
             cur.execute(
                 """
                 SELECT id
@@ -429,76 +485,221 @@ def startRazorpaySubscription(event, connection):
 
             existing = cur.fetchone()
 
-            if existing:
-                connection.commit()
-                return {
-                    "status": 1,
-                    "message": "Subscription record already exists",
-                    "plan_id": plan_id,
-                }
-
-            # Fetch subscription details from Razorpay
-            # before trusting its status or current_end.
-            # Use your existing Razorpay API helper here.
-            #
-            # Do not mark payment successful based only on
-            # the client-provided subscription ID.
-
-            cur.execute(
-                """
-                INSERT INTO razorpay_subscription (
-                    user_id,
-                    plan_id,
-                    razorpay_subscription_id,
-                    razorpay_plan_id,
-                    razorpay_status,
-                    payload,
-                    current_end,
-                    platform,
-                    currency,
-                    amount
+            if not existing:
+                cur.execute(
+                    """
+                    INSERT INTO razorpay_subscription (
+                        user_id,
+                        plan_id,
+                        razorpay_subscription_id,
+                        razorpay_plan_id,
+                        razorpay_status,
+                        payload,
+                        current_end,
+                        platform,
+                        currency,
+                        amount
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s
+                    )
+                    """,
+                    (
+                        user_id,
+                        plan_id,
+                        razorpay_subscription_id,
+                        razorpay_plan_id,
+                        subscription.get("status", "START"),
+                        payload_json,
+                        current_end,
+                        platform,
+                        currency,
+                        amount_rupees,
+                    ),
                 )
-                VALUES (
-                    %s, %s, %s, %s, %s,
-                    %s, NULL, %s, %s, %s
-                )
-                """,
-                (
-                    user_id,
-                    plan_id,
-                    razorpay_subscription_id,
-                    razorpay_plan_id,
-                    "START",
-                    None,
-                    platform,
-                    currency,
-                    amount,
-                ),
-            )
 
             connection.commit()
 
-        return {
-            "status": 1,
-            "message": "Subscription record created",
-            "plan_id": plan_id,
-            "razorpay_subscription_id": razorpay_subscription_id,
-        }
+        logger.info(
+            "Subscription created and saved: %s",
+            razorpay_subscription_id,
+        )
 
-    except KeyError as e:
+        # 7. Return the subscription details to the app.
         return {
-            "status": 0,
-            "message": f"{e.args[0]} is required",
+            "statusCode": 200,
+            "headers": {
+                "Content-Type": "application/json"
+            },
+            "status": 1,
+            "subscriptionData": subscription,
+            "planData": razorpay_plan,
+            "planmasterId": plan_id,
+            "razorpayPlanId": razorpay_plan_id,
+            "amount": str(amount_rupees),
+            "currency": currency,
         }
 
     except Exception:
         connection.rollback()
-        logger.exception("startRazorpaySubscription error")
+        logger.exception("createRazorpaySubscription error")
 
         return {
-            "status": 0,
-            "message": "Unable to save subscription",
+            "statusCode": 500,
+            "body": json.dumps({
+                "status": 0,
+                "message": "Unable to create subscription",
+            }),
         }
+
+
+
+# def startRazorpaySubscription(event, connection):
+#     """
+#     Save one Razorpay subscription record.
+
+#     Important:
+#     This method saves the subscription record.
+#     It does not assume that payment has succeeded merely
+#     because a subscription ID exists.
+#     """
+#     try:
+#         user_id = event["user_id"]
+#         plan_input = event["plan_id"]
+#         razorpay_subscription_id = event["razorpay_subscription_id"]
+#         staging = event.get("staging", False)
+#         platform = get_platform(event)
+#         currency = get_currency(event)
+
+#         # Verify checkout signature when required.
+#         if env.REQUIRE_SUB_SIGNATURE:
+#             payment_id = event.get("razorpay_payment_id")
+#             signature = event.get("razorpay_signature")
+
+#             if not payment_id or not signature:
+#                 return {
+#                     "status": 0,
+#                     "message": (
+#                         "razorpay_payment_id and "
+#                         "razorpay_signature are required"
+#                     ),
+#                 }
+
+#             _, key_secret = env.get_razorpay_keys(staging)
+
+#             if not verify_signature(
+#                 f"{payment_id}|{razorpay_subscription_id}",
+#                 signature,
+#                 key_secret,
+#             ):
+#                 return {
+#                     "status": 0,
+#                     "message": "Invalid signature",
+#                 }
+
+#         with connection.cursor() as cur:
+#             plan_result = resolve_plan(
+#                 cur, plan_input, staging, currency
+#             )
+
+#             if not plan_result:
+#                 return {
+#                     "status": 0,
+#                     "message": "Plan not found",
+#                 }
+
+#             plan_id = plan_result["plan_id"]
+
+#             # Prefer the server-resolved Razorpay plan ID.
+#             razorpay_plan_id = plan_result["rzp_plan_id"]
+
+#             # Use the plan's server-side amount.
+#             amount = plan_result.get("amount")
+
+#             # Avoid duplicate rows during retries.
+#             cur.execute(
+#                 """
+#                 SELECT id
+#                 FROM razorpay_subscription
+#                 WHERE razorpay_subscription_id = %s
+#                 LIMIT 1
+#                 """,
+#                 (razorpay_subscription_id,),
+#             )
+
+#             existing = cur.fetchone()
+
+#             if existing:
+#                 connection.commit()
+#                 return {
+#                     "status": 1,
+#                     "message": "Subscription record already exists",
+#                     "plan_id": plan_id,
+#                 }
+
+#             # Fetch subscription details from Razorpay
+#             # before trusting its status or current_end.
+#             # Use your existing Razorpay API helper here.
+#             #
+#             # Do not mark payment successful based only on
+#             # the client-provided subscription ID.
+
+#             cur.execute(
+#                 """
+#                 INSERT INTO razorpay_subscription (
+#                     user_id,
+#                     plan_id,
+#                     razorpay_subscription_id,
+#                     razorpay_plan_id,
+#                     razorpay_status,
+#                     payload,
+#                     current_end,
+#                     platform,
+#                     currency,
+#                     amount
+#                 )
+#                 VALUES (
+#                     %s, %s, %s, %s, %s,
+#                     %s, NULL, %s, %s, %s
+#                 )
+#                 """,
+#                 (
+#                     user_id,
+#                     plan_id,
+#                     razorpay_subscription_id,
+#                     razorpay_plan_id,
+#                     "START",
+#                     None,
+#                     platform,
+#                     currency,
+#                     amount,
+#                 ),
+#             )
+
+#             connection.commit()
+
+#         return {
+#             "status": 1,
+#             "message": "Subscription record created",
+#             "plan_id": plan_id,
+#             "razorpay_subscription_id": razorpay_subscription_id,
+#         }
+
+#     except KeyError as e:
+#         return {
+#             "status": 0,
+#             "message": f"{e.args[0]} is required",
+#         }
+
+#     except Exception:
+#         connection.rollback()
+#         logger.exception("startRazorpaySubscription error")
+
+#         return {
+#             "status": 0,
+#             "message": "Unable to save subscription",
+#         }
 
 
 
@@ -579,22 +780,10 @@ def createRentalOrder(event, connection):
     """
     Create a Razorpay order for one or multiple rental books.
 
-    Input example:
-    {
-        "method": "createRentalOrder",
-        "user_id": 1,
-        "story_id": "10,11",
-        "platform": "web",
-        "currency": "INR",
-        "staging": True
-    }
-
-    Flow:
-    1. Validate rental books and prices.
-    2. Create Razorpay order.
-    3. Insert one pending/created order record into razorpay_order.
-    4. Do not insert into book_rentals here.
-       Rental entries are created only after payment verification succeeds.
+    - One razorpay_order row for all selected books.
+    - Amount stored in rupees in the database.
+    - Razorpay order amount sent in paise.
+    - No book_rentals entries until payment is verified successful.
     """
     try:
         user_id = event["user_id"]
@@ -604,7 +793,6 @@ def createRentalOrder(event, connection):
         price_col = PRICE_COLUMNS[currency]
         staging = event.get("staging", False)
 
-        # Parse story IDs and remove duplicates while preserving order.
         story_ids = [
             int(s.strip())
             for s in str(raw_ids).split(",")
@@ -631,10 +819,7 @@ def createRentalOrder(event, connection):
         already_rented = []
 
         with connection.cursor() as cur:
-
-            # Validate all books before creating the order.
             for story_id in story_ids:
-
                 if get_active_rental(connection, user_id, story_id):
                     already_rented.append(story_id)
                     continue
@@ -655,22 +840,24 @@ def createRentalOrder(event, connection):
                 if (
                     not book
                     or book.get("price") is None
-                    or book["price"] <= 0
+                    or Decimal(str(book["price"])) <= 0
                 ):
                     unavailable.append(story_id)
                     continue
 
+                # Assumes storymaster prices are in rupees.
+                price_rupees = Decimal(str(book["price"]))
+                amount_paise = int(price_rupees * 100)
+
                 items.append({
                     "story_id": story_id,
-                    "amount_paise": to_paise(book["price"]),
+                    "amount_paise": amount_paise,
                     "rent_days": int(
                         book.get("rent_days")
                         or env.DEFAULT_RENT_DAYS
                     ),
                 })
 
-            # Reject the complete request if any book is invalid
-            # or is already rented by this user.
             if unavailable or already_rented:
                 return {
                     "status": 0,
@@ -688,13 +875,13 @@ def createRentalOrder(event, connection):
             total_paise = sum(
                 item["amount_paise"] for item in items
             )
+            total_rupees = Decimal(total_paise) / Decimal("100")
 
             receipt = (
                 f"rent_{user_id}_"
                 f"{int(datetime.now(timezone.utc).timestamp())}"
             )[:40]
 
-            # Create the order with Razorpay.
             order, code = razorpay_request(
                 "POST",
                 "orders",
@@ -719,8 +906,6 @@ def createRentalOrder(event, connection):
                     "debug": order,
                 }
 
-            # Save the order details only.
-            # No rental entries are created at this stage.
             book_ids = ",".join(
                 str(item["story_id"]) for item in items
             )
@@ -760,10 +945,10 @@ def createRentalOrder(event, connection):
                     user_id,
                     order["id"],
                     book_ids,
-                    total_paise,
+                    total_rupees,
                     currency,
-                    order.get("status", "created"),
-                    "START",
+                    order.get("status", "START"),
+                    "created",
                     "rental",
                     order.get("receipt", receipt),
                     json.dumps(payload),
@@ -775,8 +960,9 @@ def createRentalOrder(event, connection):
 
         return {
             "status": 1,
-            "message": "Rental order created successfully. Payment is pending.",
+            "message": "Rental order created. Payment is pending.",
             "order": order,
+            "total_amount": str(total_rupees),
             "total_amount_paise": total_paise,
             "currency": currency,
             "items": items,
@@ -789,14 +975,14 @@ def createRentalOrder(event, connection):
             "message": f"{e.args[0]} is required",
         }
 
-    except Exception as e:
+    except Exception:
         connection.rollback()
         logger.exception("createRentalOrder error")
-
         return {
             "status": 0,
             "message": "Unable to create rental order",
         }
+
 
 def mark_rental_paid(connection, order_id, payment_id):
     """verifyRentalPayment and webhook rendum idha use pannum. Idempotent."""
