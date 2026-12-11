@@ -1,19 +1,5 @@
 """
-DB changes (deploy panradhukku munnadi oru thadava run pannunga):
-  ALTER TABLE razorpay_subscription ADD COLUMN platform VARCHAR(10) NULL;
-  ALTER TABLE book_rentals          ADD COLUMN platform VARCHAR(10) NULL;
-  ALTER TABLE book_rentals ADD COLUMN currency CHAR(3) NOT NULL DEFAULT 'INR';
-  ALTER TABLE book_rentals
-    DROP INDEX uq_order_id, DROP INDEX uq_payment_id,
-    ADD UNIQUE KEY uq_order_story (razorpay_order_id, story_id),
-    ADD UNIQUE KEY uq_payment_story (razorpay_payment_id, story_id);
-  -- index ALTER already run pannitinga-na marubadiyum vendam
-  ALTER TABLE planmaster
-    ADD COLUMN razorpay_plan_id_usd VARCHAR(50) NULL,
-    ADD COLUMN test_razorpay_plan_id_usd VARCHAR(50) NULL;
-  ALTER TABLE razorpay_subscription
-    ADD COLUMN currency CHAR(3) NULL,
-    ADD COLUMN amount INT NULL;  -- paise / cents
+Razorpay subscription and rental serverless API.
 """
 import json
 import base64
@@ -367,59 +353,153 @@ def createRazorpaySubscription(event, connection):
         return {"statusCode": 500, "body": json.dumps({"status": 0, "message": str(error)})}
 
 
+
 def startRazorpaySubscription(event, connection):
     """
-    App-la payment success aana aprom call aagum.
-    Razorpay checkout kudukkura razorpay_payment_id + razorpay_signature venum.
+    Save one Razorpay subscription record.
+
+    Important:
+    This method saves the subscription record.
+    It does not assume that payment has succeeded merely
+    because a subscription ID exists.
     """
     try:
         user_id = event["user_id"]
-        plan_input = event["plan_id"]  # planmaster.plan_id (illa pazhaya "plan_xxx" Razorpay id)
+        plan_input = event["plan_id"]
         razorpay_subscription_id = event["razorpay_subscription_id"]
         staging = event.get("staging", False)
         platform = get_platform(event)
         currency = get_currency(event)
 
-        # Signature verify (client-ah nambakoodathu)
+        # Verify checkout signature when required.
         if env.REQUIRE_SUB_SIGNATURE:
             payment_id = event.get("razorpay_payment_id")
             signature = event.get("razorpay_signature")
+
             if not payment_id or not signature:
-                return {"status": 0, "message": "razorpay_payment_id and razorpay_signature are required"}
+                return {
+                    "status": 0,
+                    "message": (
+                        "razorpay_payment_id and "
+                        "razorpay_signature are required"
+                    ),
+                }
+
             _, key_secret = env.get_razorpay_keys(staging)
-            if not verify_signature(f"{payment_id}|{razorpay_subscription_id}", signature, key_secret):
-                return {"status": 0, "message": "Invalid signature"}
+
+            if not verify_signature(
+                f"{payment_id}|{razorpay_subscription_id}",
+                signature,
+                key_secret,
+            ):
+                return {
+                    "status": 0,
+                    "message": "Invalid signature",
+                }
 
         with connection.cursor() as cur:
-            plan_result = resolve_plan(cur, plan_input, staging, currency)
-            if not plan_result:
-                return {"status": 0, "message": "Plan not found"}
-            plan_id = plan_result["plan_id"]
-            # app anuppina value irundha adhu, illana planmaster-la irundhu
-            razorpay_plan_id = event.get("razorpay_plan_id") or plan_result["rzp_plan_id"]
+            plan_result = resolve_plan(
+                cur, plan_input, staging, currency
+            )
 
-            # Duplicate insert avoid (app retry / webhook already created)
+            if not plan_result:
+                return {
+                    "status": 0,
+                    "message": "Plan not found",
+                }
+
+            plan_id = plan_result["plan_id"]
+
+            # Prefer the server-resolved Razorpay plan ID.
+            razorpay_plan_id = plan_result["rzp_plan_id"]
+
+            # Use the plan's server-side amount.
+            amount = plan_result.get("amount")
+
+            # Avoid duplicate rows during retries.
             cur.execute(
-                "SELECT 1 FROM razorpay_subscription WHERE razorpay_subscription_id = %s LIMIT 1",
+                """
+                SELECT id
+                FROM razorpay_subscription
+                WHERE razorpay_subscription_id = %s
+                LIMIT 1
+                """,
                 (razorpay_subscription_id,),
             )
-            if not cur.fetchone():
-                cur.execute(
-                    """INSERT INTO razorpay_subscription
-                       (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, razorpay_status, platform, currency)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                    (user_id, plan_id, razorpay_subscription_id, razorpay_plan_id, "START", platform, currency),
+
+            existing = cur.fetchone()
+
+            if existing:
+                connection.commit()
+                return {
+                    "status": 1,
+                    "message": "Subscription record already exists",
+                    "plan_id": plan_id,
+                }
+
+            # Fetch subscription details from Razorpay
+            # before trusting its status or current_end.
+            # Use your existing Razorpay API helper here.
+            #
+            # Do not mark payment successful based only on
+            # the client-provided subscription ID.
+
+            cur.execute(
+                """
+                INSERT INTO razorpay_subscription (
+                    user_id,
+                    plan_id,
+                    razorpay_subscription_id,
+                    razorpay_plan_id,
+                    razorpay_status,
+                    payload,
+                    current_end,
+                    platform,
+                    currency,
+                    amount
                 )
+                VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, NULL, %s, %s, %s
+                )
+                """,
+                (
+                    user_id,
+                    plan_id,
+                    razorpay_subscription_id,
+                    razorpay_plan_id,
+                    "START",
+                    None,
+                    platform,
+                    currency,
+                    amount,
+                ),
+            )
+
             connection.commit()
 
-        return {"status": 1, "plan_id": plan_id}
+        return {
+            "status": 1,
+            "message": "Subscription record created",
+            "plan_id": plan_id,
+            "razorpay_subscription_id": razorpay_subscription_id,
+        }
 
     except KeyError as e:
-        return {"status": 0, "message": f"{e.args[0]} is required"}
-    except Exception as e:
+        return {
+            "status": 0,
+            "message": f"{e.args[0]} is required",
+        }
+
+    except Exception:
         connection.rollback()
-        logger.error(f"startRazorpaySubscription error: {e}")
-        return {"status": 0, "message": str(e)}
+        logger.exception("startRazorpaySubscription error")
+
+        return {
+            "status": 0,
+            "message": "Unable to save subscription",
+        }
+
 
 
 def cancelRazorpaySubscription(event, connection):
@@ -494,85 +574,229 @@ def getRazorpayStatus(event, connection):
 # ═════════════════════════════════════════════════════════
 #  RENTAL (one or more books, one payment -> Orders API)
 # ═════════════════════════════════════════════════════════
+
 def createRentalOrder(event, connection):
     """
-    Oru book illa pala books - rendukkum idhe method.
-    Input: {"method": "createRentalOrder", "user_id": 1,
-            "story_id": "10,11", "platform": "web", "currency": "INR", "staging": true}
+    Create a Razorpay order for one or multiple rental books.
+
+    Input example:
+    {
+        "method": "createRentalOrder",
+        "user_id": 1,
+        "story_id": "10,11",
+        "platform": "web",
+        "currency": "INR",
+        "staging": True
+    }
+
+    Flow:
+    1. Validate rental books and prices.
+    2. Create Razorpay order.
+    3. Insert one pending/created order record into razorpay_order.
+    4. Do not insert into book_rentals here.
+       Rental entries are created only after payment verification succeeds.
     """
     try:
         user_id = event["user_id"]
-        raw_ids = get_story_id(event)  # 10 illa "10,11,15"
+        raw_ids = get_story_id(event)
         platform = get_platform(event)
         currency = get_currency(event)
-        price_col = PRICE_COLUMNS[currency]  # fixed list-la irundhu, so safe
+        price_col = PRICE_COLUMNS[currency]
         staging = event.get("staging", False)
 
-        story_ids = [int(s) for s in str(raw_ids).split(",") if s.strip()]
-        story_ids = list(dict.fromkeys(story_ids))  # duplicates remove
+        # Parse story IDs and remove duplicates while preserving order.
+        story_ids = [
+            int(s.strip())
+            for s in str(raw_ids).split(",")
+            if s.strip()
+        ]
+        story_ids = list(dict.fromkeys(story_ids))
+
         if not story_ids:
-            return {"status": 0, "message": "story_id is required"}
+            return {
+                "status": 0,
+                "message": "story_id is required",
+            }
+
         if len(story_ids) > 50:
-            return {"status": 0, "message": "Maximum 50 items"}
+            return {
+                "status": 0,
+                "message": "Maximum 50 items",
+            }
 
         key_id, key_secret = env.get_razorpay_keys(staging)
-        items, unavailable, already_rented = [], [], []
+
+        items = []
+        unavailable = []
+        already_rented = []
 
         with connection.cursor() as cur:
+
+            # Validate all books before creating the order.
             for story_id in story_ids:
+
                 if get_active_rental(connection, user_id, story_id):
                     already_rented.append(story_id)
                     continue
-                # Price SERVER-la irundhu thaan
+
                 cur.execute(
-                    f"SELECT {price_col} AS price, rent_days FROM storymaster WHERE story_id=%s",
+                    f"""
+                    SELECT
+                        {price_col} AS price,
+                        rent_days
+                    FROM storymaster
+                    WHERE story_id = %s
+                    """,
                     (story_id,),
                 )
+
                 book = cur.fetchone()
-                if not book or not book.get("price") or book["price"] <= 0:
+
+                if (
+                    not book
+                    or book.get("price") is None
+                    or book["price"] <= 0
+                ):
                     unavailable.append(story_id)
                     continue
+
                 items.append({
                     "story_id": story_id,
                     "amount_paise": to_paise(book["price"]),
-                    "rent_days": int(book.get("rent_days") or env.DEFAULT_RENT_DAYS),
+                    "rent_days": int(
+                        book.get("rent_days")
+                        or env.DEFAULT_RENT_DAYS
+                    ),
                 })
 
-            # Edhavadhu problem irundha user cart-ah sari pannattum
+            # Reject the complete request if any book is invalid
+            # or is already rented by this user.
             if unavailable or already_rented:
-                return {"status": 0, "message": "Some items cannot be rented",
-                        "unavailable": unavailable, "already_rented": already_rented}
+                return {
+                    "status": 0,
+                    "message": "Some items cannot be rented",
+                    "unavailable": unavailable,
+                    "already_rented": already_rented,
+                }
 
-            total_paise = sum(i["amount_paise"] for i in items)
+            if not items:
+                return {
+                    "status": 0,
+                    "message": "No valid rental items found",
+                }
 
-            order, code = razorpay_request("POST", "orders", key_id, key_secret, {
-                "amount": total_paise,
-                "currency": currency,
-                "receipt": f"rent_{user_id}_{int(datetime.now(timezone.utc).timestamp())}"[:40],
-                "notes": {"user_id": str(user_id), "type": "rental", "platform": platform},
-            })
-            if code != 200:
-                return {"status": 0, "message": "Order creation failed", "debug": order}
-
-            # Ovvoru book-kum oru row, ellathukum same order_id
-            cur.executemany(
-                """INSERT INTO book_rentals
-                   (user_id, story_id, razorpay_order_id, amount_paise, rent_days, platform, currency)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                [(user_id, i["story_id"], order["id"], i["amount_paise"], i["rent_days"], platform, currency)
-                 for i in items],
+            total_paise = sum(
+                item["amount_paise"] for item in items
             )
+
+            receipt = (
+                f"rent_{user_id}_"
+                f"{int(datetime.now(timezone.utc).timestamp())}"
+            )[:40]
+
+            # Create the order with Razorpay.
+            order, code = razorpay_request(
+                "POST",
+                "orders",
+                key_id,
+                key_secret,
+                {
+                    "amount": total_paise,
+                    "currency": currency,
+                    "receipt": receipt,
+                    "notes": {
+                        "user_id": str(user_id),
+                        "type": "rental",
+                        "platform": platform,
+                    },
+                },
+            )
+
+            if code != 200:
+                return {
+                    "status": 0,
+                    "message": "Order creation failed",
+                    "debug": order,
+                }
+
+            # Save the order details only.
+            # No rental entries are created at this stage.
+            book_ids = ",".join(
+                str(item["story_id"]) for item in items
+            )
+
+            payload = {
+                "items": items,
+                "rent_days": {
+                    str(item["story_id"]): item["rent_days"]
+                    for item in items
+                },
+            }
+
+            cur.execute(
+                """
+                INSERT INTO razorpay_order (
+                    user_id,
+                    razorpay_order_id,
+                    razorpay_payment_id,
+                    book_ids,
+                    amount,
+                    currency,
+                    razorpay_status,
+                    payment_status,
+                    payment_type,
+                    method,
+                    receipt,
+                    payload,
+                    paid_at,
+                    platform
+                )
+                VALUES (
+                    %s, %s, NULL, %s, %s, %s,
+                    %s, %s, %s, NULL, %s, %s, NULL, %s
+                )
+                """,
+                (
+                    user_id,
+                    order["id"],
+                    book_ids,
+                    total_paise,
+                    currency,
+                    order.get("status", "created"),
+                    "START",
+                    "rental",
+                    order.get("receipt", receipt),
+                    json.dumps(payload),
+                    platform,
+                ),
+            )
+
             connection.commit()
 
-        return {"status": 1, "order": order, "total_amount_paise": total_paise, "currency": currency, "items": items}
+        return {
+            "status": 1,
+            "message": "Rental order created successfully. Payment is pending.",
+            "order": order,
+            "total_amount_paise": total_paise,
+            "currency": currency,
+            "items": items,
+        }
 
     except KeyError as e:
-        return {"status": 0, "message": f"{e.args[0]} is required"}
+        connection.rollback()
+        return {
+            "status": 0,
+            "message": f"{e.args[0]} is required",
+        }
+
     except Exception as e:
         connection.rollback()
-        logger.error(f"createRentalOrder error: {e}")
-        return {"status": 0, "message": str(e)}
+        logger.exception("createRentalOrder error")
 
+        return {
+            "status": 0,
+            "message": "Unable to create rental order",
+        }
 
 def mark_rental_paid(connection, order_id, payment_id):
     """verifyRentalPayment and webhook rendum idha use pannum. Idempotent."""
