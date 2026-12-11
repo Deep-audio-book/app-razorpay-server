@@ -776,12 +776,13 @@ def getRazorpayStatus(event, connection):
 #  RENTAL (one or more books, one payment -> Orders API)
 # ═════════════════════════════════════════════════════════
 
+
 def createRentalOrder(event, connection):
     """
     Create a Razorpay order for one or multiple rental stories.
 
     - One razorpay_order row for all selected stories.
-    - story_ids stored as a JSON array in the database.
+    - story_ids stored as comma-separated IDs: 9,2,3.
     - Amount stored in rupees in the database.
     - Razorpay order amount sent in paise.
     - No book_rentals entries until payment is verified successful.
@@ -801,7 +802,7 @@ def createRentalOrder(event, connection):
             if s.strip()
         ]
 
-        # Remove duplicate story IDs while preserving order.
+        # Remove duplicate IDs while preserving order.
         story_ids = list(dict.fromkeys(story_ids))
 
         if not story_ids:
@@ -865,8 +866,7 @@ def createRentalOrder(event, connection):
                     ),
                 })
 
-            # Reject the request if any story is unavailable
-            # or already rented.
+            # Reject if any requested story cannot be rented.
             if unavailable or already_rented:
                 return {
                     "status": 0,
@@ -920,13 +920,12 @@ def createRentalOrder(event, connection):
                     "debug": order,
                 }
 
-            # Store story IDs as a valid JSON array.
-            # Example: [9, 2, 3]
-            story_ids_json = json.dumps([
-                item["story_id"] for item in items
-            ])
+            # Store IDs as comma-separated values: 9,2,3.
+            story_ids_value = ",".join(
+                str(item["story_id"]) for item in items
+            )
 
-            # Store individual rental details in the payload.
+            # Store rental details as JSON.
             payload = {
                 "items": items,
                 "rent_days": {
@@ -962,7 +961,7 @@ def createRentalOrder(event, connection):
                 (
                     user_id,
                     order["id"],
-                    story_ids_json,
+                    story_ids_value,
                     total_rupees,
                     currency,
                     order.get("status", "created"),
